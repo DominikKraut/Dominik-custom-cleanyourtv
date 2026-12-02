@@ -1,0 +1,28 @@
+// Fork-only signing override for the launcher's release APK.
+//
+// Applied ONLY by .github/workflows/launcher-release.yml (gradlew -I <this file>). Local builds never load it, so
+// launcher/app/build.gradle stays exactly as upstream has it and keeps signing release with the debug key.
+//
+// With LAUNCHER_KEYSTORE_FILE unset this script does nothing at all: the build falls back to the module's own
+// signingConfigs.debug. With it set, release is signed with that keystore instead. The defaults below are the
+// well-known values of an Android debug keystore (~/.android/debug.keystore); override them with env vars if the
+// keystore is a different one.
+def keystorePath = System.getenv('LAUNCHER_KEYSTORE_FILE')
+if (!keystorePath) {
+    return
+}
+
+allprojects { p ->
+    p.plugins.withId('com.android.application') {
+        // finalizeDsl runs after build.gradle is evaluated, so it wins over `signingConfig signingConfigs.debug`.
+        p.extensions.getByName('androidComponents').finalizeDsl { android ->
+            def cfg = android.signingConfigs.maybeCreate('forkRelease')
+            cfg.storeFile = p.file(keystorePath)
+            cfg.storePassword = System.getenv('LAUNCHER_KEYSTORE_PASSWORD') ?: 'android'
+            cfg.keyAlias = System.getenv('LAUNCHER_KEY_ALIAS') ?: 'androiddebugkey'
+            cfg.keyPassword = System.getenv('LAUNCHER_KEY_PASSWORD') ?: 'android'
+            android.buildTypes.getByName('release').signingConfig = cfg
+            p.logger.lifecycle("launcher-release: release is signed with LAUNCHER_KEYSTORE_FILE (alias ${cfg.keyAlias})")
+        }
+    }
+}
