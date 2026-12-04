@@ -122,9 +122,8 @@ import json, os, sys
 now = json.load(open(sys.argv[1]))
 ok = lambda m: print(f"  \033[32mPASS\033[0m {m}")
 bad = lambda m: (print(f"  \033[31mFAIL\033[0m {m}"), sys.exit(1))
-if now.get("power_on_home_always") is not True:
-    bad("config.json: power_on_home_always is not true")
-ok("config.json: power_on_home_always is true")
+# A user choice, not a health check: false lets a waking console's input stay on screen.
+print(f"  note config.json: power_on_home_always is {json.dumps(now.get('power_on_home_always'))}")
 if os.path.exists(sys.argv[2]):
     before = json.load(open(sys.argv[2]))
     if now != before:
