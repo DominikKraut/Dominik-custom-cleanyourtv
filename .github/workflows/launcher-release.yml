@@ -3,7 +3,7 @@
 # Runs monthly (the 1st) and on manual dispatch.
 #   1. sync    merge upstream main into this fork's main. A conflict opens an issue and stops: no release.
 #   2. build   build launcher/ release, signed with the keystore in the LAUNCHER_KEYSTORE secret (base64),
-#              through .github/launcher-release/signing.init.gradle. Fork-only launcher changes (banners) live in
+#              through .github/launcher-release/signing.init.gradle. Fork-only launcher changes (banners, WakeOwner) live in
 #              .github/launcher-release/launcher.patch and are applied to the runner's checkout only, so upstream
 #              files in main stay untouched. If upstream changes the same lines, the build stops at "git apply".
 #   3. publish a GitHub Release only when versionCode or the upstream commit changed since the last one.
@@ -146,7 +146,7 @@ jobs:
         run: |
           size=$(stat -c %s launcher/app/build/outputs/apk/release/app-release.apk)
           echo "release APK: $((size / 1024)) KB"
-          # Upstream CI keeps the plain build under 576 KB; the two patch banners add ~43 KB.
+          # Upstream CI keeps the plain build under 576 KB; the patch (banners ~43 KB, WakeOwner) adds ~45 KB.
           test "$size" -lt 655360 || { echo "APK is over 640 KB; the launcher targets 1 GB TVs, keep it small"; exit 1; }
       - name: Describe the APK
         id: apk

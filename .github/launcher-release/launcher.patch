@@ -1,3 +1,275 @@
+diff --git a/launcher/app/src/main/AndroidManifest.xml b/launcher/app/src/main/AndroidManifest.xml
+index ca18afa9..7163be91 100644
+--- a/launcher/app/src/main/AndroidManifest.xml
++++ b/launcher/app/src/main/AndroidManifest.xml
+@@ -18,6 +18,10 @@
+          list (ServiceRepair). Granted with pm grant by build-and-install when a helper is enabled. -->
+     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+         tools:ignore="ProtectedPermissions" />
++    <!-- wake_owner_inputs (WakeOwner): reads which device woke the TV from the system log. Granted once with:
++         pm grant com.gathin.tvhome android.permission.READ_LOGS -->
++    <uses-permission android:name="android.permission.READ_LOGS"
++        tools:ignore="ProtectedPermissions" />
+     <!-- YaOS (Yandex TV OS): HDMI, AV and the tuner all play in com.yandex.tv.live, whose activities require
+          this permission (protection level normal, so it is granted at install). Ignored on other TVs. -->
+     <uses-permission android:name="yandex.tv.permission.ACCESS_TV_SOURCE" />
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/Config.java b/launcher/app/src/main/java/com/gathin/tvhome/Config.java
+index e9cfccd9..59b599c2 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/Config.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/Config.java
+@@ -938,6 +938,14 @@ final class Config {
+         return out;
+     }
+ 
++    /** One list key straight from the theme's config.json, empty without one: for a helper that needs no full Config. */
++    static List<String> overlayList(Context ctx, String key) {
++        File dir = dir(ctx);
++        File file = dir != null ? new File(dir, FILE_NAME) : null;
++        JSONObject json = readOverlay(ctx, file, Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState()));
++        return json == null ? Collections.emptyList() : stringList(json, key, Collections.emptyList());
++    }
++
+     private static List<String> stringList(JSONObject o, String key, List<String> fallback) {
+         Object v = o.opt(key);
+         if (!(v instanceof JSONArray)) return fallback;
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/HomeKeyService.java b/launcher/app/src/main/java/com/gathin/tvhome/HomeKeyService.java
+index 8ec064c1..2f69a42d 100644
+--- a/launcher/app/src/main/java/com/gathin/tvhome/HomeKeyService.java
++++ b/launcher/app/src/main/java/com/gathin/tvhome/HomeKeyService.java
+@@ -98,6 +98,8 @@ public class HomeKeyService extends AccessibilityService {
+     private boolean steppingOut;
+     /** The bound helper, so the opt-in broadcast can arm it without waiting for a new connection. */
+     static HomeKeyService running;
++    /** wake_owner_inputs, off unless a theme lists devices. */
++    private WakeOwner wakeOwner;
+ 
+     @Override
+     protected void onServiceConnected() {
+@@ -158,6 +160,7 @@ public class HomeKeyService extends AccessibilityService {
+         }
+         if (gamepads != null) gamepads.stop();
+         if (consumeVolumeKeys) VolumeKeys.stop();
++        if (wakeOwner != null) wakeOwner.stop();
+         super.onDestroy();
+     }
+ 
+@@ -207,6 +210,8 @@ public class HomeKeyService extends AccessibilityService {
+         homeLongPressHome = config.homeLongPressHome;
+         frontAppKeys = RemoteKeys.parseFrontAppKeys(config.appKeys);
+         frontAppScancodes = RemoteKeys.parseFrontAppScancodes(config.appKeys);
++        if (wakeOwner != null) wakeOwner.stop();
++        wakeOwner = WakeOwner.start(this, handler, Config.overlayList(this, "wake_owner_inputs"));
+         boolean watchFront = !frontAppKeys.isEmpty() || !frontAppScancodes.isEmpty();
+         stockHome.clear();
+         stockHomePackage = config.stockHomeRedirect;
+@@ -286,6 +291,11 @@ public class HomeKeyService extends AccessibilityService {
+                 && event.getKeyCode() != KeyEvent.KEYCODE_POWER && event.getKeyCode() != KeyEvent.KEYCODE_WAKEUP) {
+             powerOnUntil = 0;
+         }
++        // wake_owner_inputs: same rule, a key after waking means the user picks the input from now on.
++        if (wakeOwner != null && event.getAction() == KeyEvent.ACTION_DOWN
++                && event.getKeyCode() != KeyEvent.KEYCODE_POWER && event.getKeyCode() != KeyEvent.KEYCODE_WAKEUP) {
++            wakeOwner.userActed();
++        }
+         if (consumeVolumeKeys && VolumeKeys.handle(this, event)) return true;
+         // A scancode entry is more specific than any keycode, so it goes first.
+         if (RemoteKeys.handle(this, event, inFront(appScancodes, frontAppScancodes, event.getScanCode()),
+diff --git a/launcher/app/src/main/java/com/gathin/tvhome/WakeOwner.java b/launcher/app/src/main/java/com/gathin/tvhome/WakeOwner.java
+new file mode 100644
+index 00000000..24da2397
+--- /dev/null
++++ b/launcher/app/src/main/java/com/gathin/tvhome/WakeOwner.java
+@@ -0,0 +1,190 @@
++package com.gathin.tvhome;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.content.pm.PackageManager;
++import android.os.Handler;
++import android.util.Log;
++
++import java.io.BufferedReader;
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * wake_owner_inputs: the device that woke the TV over CEC keeps the screen. When the TV wakes, TCL's Live TV app
++ * re-selects the input that was on before standby; CEC isn't ready yet, so the firmware queues that select and sends
++ * it ~6 s later, after one-touch play has already shown the waking device. The queued select powers on the old
++ * input's device (a PS5 wake also woke the Apple TV on HDMI 1), which then claims the screen.
++ *
++ * This reads the system log (logcat, needs READ_LOGS granted over ADB; dumpsys hdmi_control is blocked by SELinux
++ * for apps). Only for a wake with reason WAKE_REASON_HDMI: the first received <Active Source> is the owner, and while
++ * the guard runs, a later <Active Source> from another device switches back to the owner's entry. Any remote key
++ * ends the guard, so a device the user picks is never taken back. A remote wake is left to the TV, which goes back
++ * to the last input by itself. Entries: "3000=input:<input id>".
++ */
++final class WakeOwner {
++    static final String TAG = "WakeOwner";
++    /** The queued re-select lands ~6 s after the screen comes on and its device claims ~1 s later; 20 s covers retries. */
++    static final long GUARD_MS = 20_000L;
++    /** The wake line is logged just before the screen-on broadcast. */
++    static final long SLACK_MS = 3_000L;
++    /** A device that keeps claiming the screen can't make the TV switch back and forth forever. */
++    static final int MAX_RECLAIMS = 3;
++    static final String READ_LOGS = "android.permission.READ_LOGS";
++
++    private final Context ctx;
++    private final Handler handler;
++    private final Map<String, String> targets;
++    private final BroadcastReceiver screenOn = new BroadcastReceiver() {
++        @Override
++        public void onReceive(Context context, Intent intent) {
++            watch(System.currentTimeMillis());
++        }
++    };
++    private volatile long watching;
++    private volatile boolean userActed;
++    private volatile Process logcat;
++
++    private WakeOwner(Context ctx, Handler handler, Map<String, String> targets) {
++        this.ctx = ctx;
++        this.handler = handler;
++        this.targets = targets;
++    }
++
++    /** Null without entries, or without READ_LOGS: nothing it could do. */
++    static WakeOwner start(Context ctx, Handler handler, List<String> entries) {
++        Map<String, String> targets = parseTargets(entries);
++        if (targets.isEmpty()) return null;
++        if (ctx.checkSelfPermission(READ_LOGS) != PackageManager.PERMISSION_GRANTED) {
++            Log.w(TAG, "wake_owner_inputs is set but READ_LOGS is not granted: pm grant " + ctx.getPackageName() + " " + READ_LOGS);
++            return null;
++        }
++        WakeOwner owner = new WakeOwner(ctx, handler, targets);
++        ctx.registerReceiver(owner.screenOn, new IntentFilter(Intent.ACTION_SCREEN_ON));
++        Log.i(TAG, "watching " + targets.keySet());
++        return owner;
++    }
++
++    void stop() {
++        watching = 0;
++        endLogcat();
++        try {
++            ctx.unregisterReceiver(screenOn);
++        } catch (RuntimeException ignored) {
++        }
++    }
++
++    /** A remote key: the user is choosing now. */
++    void userActed() {
++        userActed = true;
++    }
++
++    private void endLogcat() {
++        Process p = logcat;
++        logcat = null;
++        if (p != null) p.destroy();
++    }
++
++    private void watch(long screenOnAt) {
++        endLogcat();
++        watching = screenOnAt;
++        userActed = false;
++        Process p;
++        try {
++            long from = screenOnAt - SLACK_MS;
++            p = new ProcessBuilder("logcat", "-v", "epoch", "-T", String.format(Locale.ROOT, "%d.%03d", from / 1000, from % 1000),
++                    "PowerManagerService:I", "HdmiCecController:I", "*:S").redirectErrorStream(true).start();
++        } catch (IOException e) {
++            Log.w(TAG, "logcat: " + e.getMessage());
++            return;
++        }
++        logcat = p;
++        handler.postDelayed(() -> {
++            if (watching == screenOnAt) endLogcat();
++        }, GUARD_MS);
++        new Thread(() -> {
++            Wake wake = new Wake();
++            try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
++                for (String line; watching == screenOnAt && (line = in.readLine()) != null; ) {
++                    String target = wake.feed(line, targets, userActed);
++                    if (target != null) {
++                        Log.i(TAG, "screen taken from owner " + wake.owner + ", switching back (" + wake.reclaims + "/" + MAX_RECLAIMS + ")");
++                        handler.post(() -> RemoteKeys.launch(ctx, target));
++                    }
++                }
++            } catch (IOException ignored) {
++                // destroy() at the end of the guard closes the stream.
++            } finally {
++                p.destroy();
++            }
++            Log.i(TAG, "guard over: hdmi wake=" + wake.hdmi + ", owner=" + wake.owner + ", switched back " + wake.reclaims + "x");
++        }, TAG).start();
++    }
++
++    /** One wake's state, fed log lines in order. No Android calls, so unit tests drive it. */
++    static final class Wake {
++        Boolean hdmi;
++        String owner;
++        int reclaims;
++
++        /** The entry to switch to because of this line, or null. */
++        String feed(String line, Map<String, String> targets, boolean userActed) {
++            if (hdmi == null) {
++                if (line.contains("Waking up from")) hdmi = line.contains("reason=WAKE_REASON_HDMI");
++                return null;
++            }
++            if (!hdmi) return null;
++            String phys = activeSource(line);
++            if (phys == null) return null;
++            // One-touch play already shows the first device to claim the screen: only remember it.
++            if (owner == null) {
++                owner = phys;
++                return null;
++            }
++            String target = targets.get(owner);
++            if (target == null || !reclaim(owner, phys, userActed, reclaims)) return null;
++            reclaims++;
++            return target;
++        }
++    }
++
++    /**
++     * Whether the screen should go back to the owner because claimant just sent <Active Source>.
++     * owner and claimant are physical addresses ("3000"); reclaims is how often this wake already switched back.
++     */
++    static boolean reclaim(String owner, String claimant, boolean userActed, int reclaims) {
++        // The owner re-claiming (it answers the TV's <Request Active Source> too) is not a theft.
++        return !userActed && !claimant.equals(owner) && reclaims < MAX_RECLAIMS;
++    }
++
++    /** "3000=input:<id>" entries by physical address, upper case, four hex digits. */
++    static Map<String, String> parseTargets(List<String> entries) {
++        Map<String, String> out = new HashMap<>();
++        for (String entry : entries) {
++            int eq = entry.indexOf('=');
++            if (eq <= 0 || eq == entry.length() - 1) continue;
++            String phys = entry.substring(0, eq).trim().replace(".", "").toUpperCase(Locale.ROOT);
++            if (phys.matches("[0-9A-F]{4}")) out.put(phys, entry.substring(eq + 1).trim());
++        }
++        return out;
++    }
++
++    // Received ([R]) only: the TV's own <Active Source> ([S], 0F:82:00:00) is not a device claiming the screen.
++    private static final Pattern ACTIVE_SOURCE = Pattern.compile(
++            "HdmiCecController.*\\[R\\]:<Active Source> [0-9A-F]F:82:([0-9A-F]{2}):([0-9A-F]{2})");
++
++    /** Physical address in a received <Active Source> log line, or null. */
++    static String activeSource(String line) {
++        Matcher m = ACTIVE_SOURCE.matcher(line);
++        return m.find() ? m.group(1) + m.group(2) : null;
++    }
++}
 diff --git a/launcher/app/src/main/res/drawable-nodpi/banner_ps5.jpg b/launcher/app/src/main/res/drawable-nodpi/banner_ps5.jpg
 new file mode 100644
 index 0000000000000000000000000000000000000000..a2a3c6b3cb0ab98b2f787828a9a305376c4e54d5
@@ -827,3 +1099,112 @@ wY!Vc~#DLyGA{Y`by+^=#=`zbHw|48#O;P_r;}~2lhUo!@m-;_H4!=kL3y_Y_)&Kwi
 literal 0
 HcmV?d00001
 
+diff --git a/launcher/app/src/test/java/com/gathin/tvhome/WakeOwnerTest.java b/launcher/app/src/test/java/com/gathin/tvhome/WakeOwnerTest.java
+new file mode 100644
+index 00000000..7bfe0071
+--- /dev/null
++++ b/launcher/app/src/test/java/com/gathin/tvhome/WakeOwnerTest.java
+@@ -0,0 +1,103 @@
++package com.gathin.tvhome;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNull;
++
++import org.junit.Test;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import java.util.Map;
++
++public class WakeOwnerTest {
++    private static final Map<String, String> TARGETS =
++            WakeOwner.parseTargets(Arrays.asList("3000=input:HW3", "2000=input:HW2", "1000=input:HW1"));
++
++    private static String wake(String reason) {
++        return "1796230674.356   732  1043 I PowerManagerService: Waking up from Asleep (uid=1000, reason=" + reason
++                + ", details=android.server.hdmi:WAKE)...";
++    }
++
++    private static String received(String phys) {
++        String hi = phys.substring(0, 2), lo = phys.substring(2);
++        String from = phys.equals("3000") ? "8F" : phys.equals("2000") ? "BF" : "4F";
++        return "1796230674.508   732   732 I HdmiCecController: [R]:<Active Source> " + from + ":82:" + hi + ":" + lo;
++    }
++
++    /** Feeds lines to one wake; returns the entries it switched to, in order. */
++    private static List<String> run(boolean userActed, String... lines) {
++        WakeOwner.Wake wake = new WakeOwner.Wake();
++        List<String> out = new ArrayList<>();
++        for (String line : lines) {
++            String target = wake.feed(line, TARGETS, userActed);
++            if (target != null) out.add(target);
++        }
++        return out;
++    }
++
++    // 2026-12-02 17:57: the PS5 wakes the TV, the TV's queued re-select wakes the Apple TV, which claims twice.
++    private static final String[] PS5_WAKE = {
++            wake("WAKE_REASON_HDMI"),
++            received("3000"),
++            "1796230674.773   732   732 I HdmiCecController: [S]:<Feature Abort> 08:00:8F:00",
++            received("3000"),
++            "1796230680.202   732   732 I HdmiCecController: [S]:<Set Stream Path> 0F:86:10:00",
++            received("1000"),
++            received("1000"),
++    };
++
++    @Test
++    public void appleTvTakingThePs5sScreenIsTakenBack() {
++        assertEquals(Arrays.asList("input:HW3", "input:HW3"), run(false, PS5_WAKE));
++    }
++
++    @Test
++    public void aRemoteKeyLetsTheUserPickAnotherDevice() {
++        assertEquals(Arrays.asList(), run(true, PS5_WAKE));
++    }
++
++    @Test
++    public void aRemoteWakeIsLeftToTheTv() {
++        assertEquals(Arrays.asList(), run(false, wake("WAKE_REASON_POWER_BUTTON"), received("1000"), received("3000")));
++    }
++
++    @Test
++    public void claimsBeforeTheWakeLineDoNotCount() {
++        assertEquals(Arrays.asList(), run(false, received("1000"), received("3000")));
++    }
++
++    @Test
++    public void switchingBackStopsAfterMaxReclaims() {
++        List<String> lines = new ArrayList<>(Arrays.asList(wake("WAKE_REASON_HDMI"), received("3000")));
++        for (int i = 0; i < 6; i++) lines.add(received("1000"));
++        assertEquals(WakeOwner.MAX_RECLAIMS, run(false, lines.toArray(new String[0])).size());
++    }
++
++    @Test
++    public void anOwnerWithoutAnEntryIsLeftAlone() {
++        WakeOwner.Wake wake = new WakeOwner.Wake();
++        Map<String, String> onlyPs5 = WakeOwner.parseTargets(Arrays.asList("3000=input:HW3"));
++        for (String line : new String[] {wake("WAKE_REASON_HDMI"), received("1000"), received("3000")}) {
++            assertNull(wake.feed(line, onlyPs5, false));
++        }
++    }
++
++    @Test
++    public void sentActiveSourceIsNotADevice() {
++        assertNull(WakeOwner.activeSource("1796230675.028   732   732 I HdmiCecController: [S]:<Active Source> 0F:82:00:00"));
++        assertEquals("3000", WakeOwner.activeSource(received("3000")));
++    }
++
++    @Test
++    public void entriesAcceptDottedAddresses() {
++        Map<String, String> targets = WakeOwner.parseTargets(Arrays.asList("3000=input:HW3", "2.0.0.0=input:HW2"));
++        assertEquals("input:HW3", targets.get("3000"));
++        assertEquals("input:HW2", targets.get("2000"));
++    }
++
++    @Test
++    public void badEntriesAreSkipped() {
++        assertEquals(0, WakeOwner.parseTargets(Arrays.asList("=x", "3000=", "zz=input:a", "300=input:b")).size());
++    }
++}
